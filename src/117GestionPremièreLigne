@@ -1,0 +1,6 @@
+POUR TOUTE LIGNE DE Table_Fam
+	// Famille de service
+	SI Table_Fam.Service = Vrai ALORS
+		VP_Liste_Fam += ["|"] + SansEspace(Table_Fam.FACODE)
+	FIN
+FIN
