@@ -138,7 +138,7 @@ TANTQUE nTours < nTimeout
 			:MT_Mode_Brut(:MC_sCanal)
 
 			// Lecture et écriture se font sur LE CANAL renvoyé par SocketAccepte, conformément à
-			// sa documentation. Vérifié le 18/08/2026 : canal « C6a842b840029c09c », 763 octets
+			// sa documentation. Vérifié le 18/08/2026 : canal « ... », 763 octets
 			// lus, 387 écrits, page affichée dans le navigateur.
 			//
 			// Les exemples de SocketLit et SocketEcrit opèrent, eux, sur le nom du socket serveur.
