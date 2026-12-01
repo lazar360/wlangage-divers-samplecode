@@ -56,8 +56,6 @@ BOUCLE
 
 	nTentative++
 
-	// #TODO NG : bascule HTTPS — remplacer par SocketCréeSSL(:MC_sNomSocket, :MC_nPortCallback,
-	// <identifiant du certificat>) et MC_sSchemeCallback = "https".
 	SI SocketCrée(:MC_sNomSocket, :MC_nPortCallback) ALORS SORTIR
 
 	SI nTentative >= :MC_nTentativesPort ALORS
