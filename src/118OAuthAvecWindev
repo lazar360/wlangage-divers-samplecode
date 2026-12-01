@@ -1,0 +1,234 @@
+//   1/ il n'existe AUCUN serveur HTTP embarqué (seul le WebSocket est serveur). Le callback
+//      est donc un socket TCP brut, avec analyse manuelle du "GET /callback?..." et réponse
+//      HTTP écrite à la main. 
+//   2/ le truc qui permet de faire ça est : SocketChangeModeTransmission
+// =====================================================================================
+
+PROCÉDURE MT_Connecter() : booléen
+
+TableauSupprimeTout(:MC_tabAnomalies)
+:MC_sTrace = ""
+
+// Le cache de l'inscription PA tombe DES LE DEBUT du consentement, quelle qu'en soit l'issue : la
+// société qui sera autorisée peut être une autre que celle décrite par le cache. Un consentement
+// abandonné en cours de route laisse alors l'objet sans état PA plutôt qu'avec un état périmé.
+:MC_bPaVerifie = Faux
+
+SI SansEspace(:MC_sClientId) = "" ALORS
+	:MT_Ajouter_Anomalie("CONFIG", "client_id absent : renseigner l'enregistrement PARAM " + ...
+	"« PENNYLANE », rubrique PRCOMPLEMENT01.")
+	RENVOYER Faux
+FIN
+
+:MT_Generer_Pkce()
+:MT_Generer_State()
+
+SI PAS :MT_Callback_Demarrer() ALORS RENVOYER Faux
+
+NavigateurLanceAppli(:MT_Url_Autorisation())
+
+sCode est une chaîne = :MT_Callback_Attendre()
+
+// Le socket est fermé DES QUE le code est là : rien ne justifie de garder un port ouvert
+// pendant l'échange, qui peut prendre plusieurs secondes.
+:MT_Callback_Arreter()
+
+SI sCode = "" ALORS RENVOYER Faux
+
+bOk est un booléen = :MT_Echanger_Code(sCode)
+
+// Le code d'autorisation ne survit pas à cette méthode : usage unique, courte durée. Le
+// code_verifier non plus, il n'a plus d'objet.
+:MC_sCodeVerifier	= ""
+:MC_sCodeChallenge	= ""
+:MC_sState			= ""
+
+RENVOYER bOk
+
+// ----------------
+PROCÉDURE MT_Callback_Demarrer() : booléen
+
+:MT_Callback_Arreter()
+
+nTentative est un entier = 0
+
+BOUCLE
+
+	nTentative++
+
+	// #TODO NG : bascule HTTPS — remplacer par SocketCréeSSL(:MC_sNomSocket, :MC_nPortCallback,
+	// <identifiant du certificat>) et MC_sSchemeCallback = "https".
+	SI SocketCrée(:MC_sNomSocket, :MC_nPortCallback) ALORS SORTIR
+
+	SI nTentative >= :MC_nTentativesPort ALORS
+		:MT_Ajouter_Anomalie("CALLBACK", "Le port " + :MC_nPortCallback + " reste indisponible après " + ...
+		(:MC_nTentativesPort * :MC_nAttentePort) + " secondes : " + ErreurInfo() + RC + ...
+		"Deux causes : le port est encore en TIME_WAIT après un consentement récent — il se libère " + ...
+		"seul en deux minutes —, ou une autre instance d'ABELIA attend déjà une autorisation.")
+		RENVOYER Faux
+	FIN
+
+	:MT_Tracer("Port " + :MC_nPortCallback + " indisponible, tentative " + nTentative + " : attente")
+
+	Multitâche(-100 * :MC_nAttentePort)
+FIN
+
+:MC_bSocketOuvert = Vrai
+:MT_Tracer("Socket d'écoute ouvert sur " + :MC_nPortCallback)
+
+// NE PAS SUPPRIMER — c'est ce seul appel qui rend le dialogue HTTP possible.
+//
+// Par défaut, un socket WLangage est en mode SocketTailleDébut : « le message est un buffer de la
+// forme <Longueur> + RC + <Chaîne à envoyer> ». WinDev préfixe donc chaque message de sa longueur.
+// Un navigateur ne connaît pas ce cadrage, et le symptôme se lit comme DEUX bugs distincts —
+// constaté le 18/08/2026, avant correction :
+//   - SocketLit attendait un message cadré et renvoyait 0 OCTET sur du HTTP brut, puis WSAENOTSOCK ;
+//   - SocketEcrit préfixait la réponse de sa longueur, si bien que le navigateur recevait des
+//     octets parasites avant "HTTP/1.1 200 OK" et coupait (ERR_CONNECTION_RESET).
+//
+// SocketSansMarqueurFin : « aucun marqueur n'est ajouté et/ou enlevé de la chaîne transmise ».
+// Seul mode compatible avec un protocole standard — la doc prévient que le mode doit être
+// identique des deux côtés, et un navigateur ne parle que le brut.
+:MT_Mode_Brut(:MC_sNomSocket)
+
+RENVOYER Vrai
+//--------------------------------
+// Passe un socket en transmission brute, sans cadrage WinDev. Indispensable pour parler HTTP.
+PROCÉDURE PRIVÉE MT_Mode_Brut(p_sNomSocket est une chaîne) : booléen
+
+bOk est un booléen = SocketChangeModeTransmission(p_sNomSocket, SocketSansMarqueurFin)
+
+SI bOk ALORS
+	:MT_Tracer("Mode brut posé sur « " + p_sNomSocket + " »")
+SINON
+	:MT_Tracer("Mode brut REFUSE sur « " + p_sNomSocket + " » : " + ErreurInfo())
+FIN
+
+RENVOYER bOk
+//-------------------------------------
+// Attend la redirection du navigateur et renvoie le code d'autorisation, ou "" .
+//
+// SANS THREAD, volontairement : SocketAttendConnexion est bloquante, mais bornée à une seconde
+// par tour. Entre deux tours, Multitâche rend la main à la fenêtre — l'écran reste vivant et un
+// bouton Annuler reste cliquable, sans la complexité d'un thread et de ses accès concurrents.
+PROCÉDURE MT_Callback_Attendre(p_nTimeoutSecondes est un entier = 0) : chaîne
+
+SI PAS :MC_bSocketOuvert ALORS
+	:MT_Ajouter_Anomalie("CALLBACK", "Socket d'écoute non ouvert.")
+	RENVOYER ""
+FIN
+
+nTimeout est un entier = p_nTimeoutSecondes
+SI nTimeout <= 0 ALORS nTimeout = :MC_nTimeoutCallback
+
+nTours		est un entier	= 0
+sCode		est une chaîne	= ""
+
+TANTQUE nTours < nTimeout
+
+	nTours++
+
+	SI SocketAttendConnexion(:MC_sNomSocket, 1000) ALORS
+
+		:MC_sCanal = SocketAccepte(:MC_sNomSocket)
+
+		SI :MC_sCanal <> "" ALORS
+
+			// Le mode de transmission se pose PAR SOCKET. La doc de SocketChangeModeTransmission
+			// admet un nom venant de SocketCrée (serveur simplifié) comme de SocketAccepte
+			// (serveur standard) : le canal accepté a donc le sien, à passer en brut aussi.
+			:MT_Mode_Brut(:MC_sCanal)
+
+			// Lecture et écriture se font sur LE CANAL renvoyé par SocketAccepte, conformément à
+			// sa documentation. Vérifié le 18/08/2026 : canal « C6a842b840029c09c », 763 octets
+			// lus, 387 écrits, page affichée dans le navigateur.
+			//
+			// Les exemples de SocketLit et SocketEcrit opèrent, eux, sur le nom du socket serveur.
+			// Cette divergence n'est qu'apparente : ils illustrent le « serveur simplifié », où le
+			// socket créé sert aussi de canal. En serveur standard — SocketAccepte — c'est bien le
+			// canal qu'il faut désigner.
+			sRequete est une chaîne = :MT_Lire_Socket(:MC_sCanal)
+
+			:MT_Tracer("Lecture sur « " + :MC_sCanal + " » : " + Taille(sRequete) + ...
+			" octets : " + Gauche(sRequete, 200))
+
+			sCode = :MT_Parser_Requete_Http(sRequete)
+
+			// Répondre AVANT de fermer : sans réponse HTTP, le navigateur affiche une erreur de
+			// connexion et l'utilisateur croit que l'autorisation a échoué.
+			//
+			// RESULTAT TESTE : SocketEcrit renvoie un booléen. Une écriture échouée en silence,
+			// c'est exactement le symptôme ERR_CONNECTION_RESET côté navigateur.
+			sReponseHttp	est une chaîne	= :MT_Reponse_Http(sCode <> "")
+
+			bEcrit			est un booléen	= SocketEcrit(:MC_sCanal, sReponseHttp)
+
+			SI PAS bEcrit ALORS
+				:MT_Ajouter_Anomalie("CALLBACK", "Réponse HTTP non transmise au navigateur : " + ...
+				ErreurInfo() + RC + "L'onglet affichera une erreur de connexion, mais le code " + ...
+				"d'autorisation a pu être lu correctement.")
+			SINON
+				:MT_Tracer("Réponse HTTP écrite (" + Taille(sReponseHttp) + " octets)")
+			FIN
+
+			// Laisser la pile TCP écouler l'envoi avant de fermer : SocketFerme sur un tampon
+			// non vidé provoque une réinitialisation de connexion.
+			Multitâche(0)
+
+			// NE FERMER QUE LE CANAL, jamais :MC_sNomSocket — ce serait fermer le socket
+			// d'ECOUTE et mettre fin à l'attente. MT_Callback_Arreter s'en charge à la fin.
+			SocketFerme(:MC_sCanal)
+			:MC_sCanal = ""
+
+			SI sCode <> "" ALORS SORTIR
+
+			// Un navigateur demande souvent /favicon.ico juste après, et ouvre parfois plusieurs
+			// connexions spéculatives : ce n'est pas un échec, on continue d'attendre.
+		FIN
+	FIN
+
+	// Rend la main à l'interface entre deux tours d'attente. Multitâche(0) — et non -1, qui
+	// n'est pas une valeur documentée : la doc ne connaît que 0 (rendre la main) et un entier
+	// positif (pause en centièmes, SANS rendre la main).
+	Multitâche(0)
+FIN
+
+SI sCode = "" ALORS
+	:MT_Ajouter_Anomalie("CALLBACK", "Aucune autorisation reçue au bout de " + nTimeout + ...
+	" secondes. L'utilisateur a peut-être fermé le navigateur sans consentir.")
+FIN
+
+RENVOYER sCode
+//-------------------------------------
+// Ferme le canal et le socket d'écoute. Appelable sans risque à tout moment, y compris deux fois.
+PROCÉDURE MT_Callback_Arreter()
+
+SI :MC_sCanal <> "" ALORS
+	SocketFerme(:MC_sCanal)
+	:MC_sCanal = ""
+FIN
+
+SI :MC_bSocketOuvert ALORS
+	SocketFerme(:MC_sNomSocket)
+	:MC_bSocketOuvert = Faux
+	:MT_Tracer("Socket d'écoute fermé")
+FIN
+//----------------------------------------
+// Echange le code d'autorisation contre les jetons.
+//
+// SANS client_secret : c'est tout l'objet de PKCE. Le code_verifier prouve que la demande vient
+// bien de l'application qui a initié l'autorisation.
+PROCÉDURE PRIVÉE MT_Echanger_Code(p_sCode est une chaîne) : booléen
+
+sCorps est une chaîne = "grant_type=authorization_code" + ...
+"&code=" + Encode(p_sCode, encodeURLParamètre) + ...
+"&redirect_uri=" + Encode(:MT_Url_Redirection(), encodeURLParamètre) + ...
+"&client_id=" + Encode(:MC_sClientId, encodeURLParamètre) + ...
+:MT_Fragment_Secret() + ...
+"&code_verifier=" + Encode(:MC_sCodeVerifier, encodeURLParamètre)
+
+// Le redirect_uri posté doit être IDENTIQUE à celui de l'autorisation. C'est la première chose
+// à relire devant un redirect_uri_mismatch.
+:MT_Tracer("redirect_uri envoyé au POST token : " + :MT_Url_Redirection())
+
+RENVOYER :MT_Poster_Token(sCorps, "authorization_code")
